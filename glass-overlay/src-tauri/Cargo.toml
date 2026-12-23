@@ -10,7 +10,6 @@ rust-version = "1.77"
 name = "glass_overlay_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
-
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -27,6 +26,7 @@ sysinfo = "0.33"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [
+    "ApplicationModel",
     "Media",
     "Media_Control",
     "Storage_Streams",
@@ -47,6 +47,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_UI_ColorSystem",
     "Win32_Devices_Display",
 ] }
 
