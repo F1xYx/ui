@@ -20,7 +20,7 @@ fn tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&toggle, &settings, &quit])?;
     TrayIconBuilder::new()
-        .icon(tauri::include_image!("../icons/32x32.png"))
+        .icon(tauri::include_image!("icons/32x32.png"))
         .tooltip("Glass Overlay")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -120,7 +120,9 @@ pub fn run() {
             app.manage(SettingsState(std::sync::Mutex::new(settings.clone())));
             app.manage(system::SystemState::new());
             app.manage(notifications::NotificationsState::default());
-            app.manage(overlay::OverlayState { shown: false });
+            app.manage(overlay::OverlayState {
+                shown: std::sync::atomic::AtomicBool::new(false),
+            });
             app.manage(shortcuts::Suspended(std::sync::atomic::AtomicBool::new(
                 false,
             )));
