@@ -1,6 +1,6 @@
 //! Глобальные хоткеи: регистрация, toggle/hold-режимы, ошибки -> откат к старым.
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
 pub const ACT_OVERLAY: &str = "overlay";
@@ -45,17 +45,17 @@ fn handle(app: &AppHandle, action: &'static str, event: ShortcutEvent) {
         }
         ACT_PLAY_PAUSE => {
             if event.state == ShortcutState::Pressed {
-                tauri::async_runtime::spawn(crate::system::media_action("play_pause"));
+                tauri::async_runtime::spawn(crate::system::media_action("play_pause", None));
             }
         }
         ACT_NEXT => {
             if event.state == ShortcutState::Pressed {
-                tauri::async_runtime::spawn(crate::system::media_action("next"));
+                tauri::async_runtime::spawn(crate::system::media_action("next", None));
             }
         }
         ACT_PREV => {
             if event.state == ShortcutState::Pressed {
-                tauri::async_runtime::spawn(crate::system::media_action("prev"));
+                tauri::async_runtime::spawn(crate::system::media_action("prev", None));
             }
         }
         ACT_DND => {
@@ -120,7 +120,7 @@ pub fn register_all(app: &AppHandle) -> Result<(), String> {
 }
 
 pub fn set_suspended(app: &AppHandle, on: bool) {
-    if let Ok(s) = app.try_state::<Suspended>() {
+    if let Some(s) = app.try_state::<Suspended>() {
         s.0.store(on, std::sync::atomic::Ordering::Relaxed);
     }
     if on {
