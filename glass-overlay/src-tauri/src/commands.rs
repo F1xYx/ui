@@ -130,7 +130,7 @@ pub fn stats_get(app: AppHandle) -> system::Stats {
 
 #[tauri::command]
 pub fn notifications_get(app: AppHandle) -> notifications::NotifState {
-    notifications::current_state(app)
+    notifications::current_state(&app)
 }
 
 #[tauri::command]
@@ -154,7 +154,7 @@ pub fn dnd_set(app: AppHandle, on: bool) {
 }
 
 #[tauri::command]
-pub async fn conn_status(app: AppHandle) -> Result<std::collections::HashMap<String, String>, String> {
+pub async fn conn_status(_app: AppHandle) -> Result<std::collections::HashMap<String, String>, String> {
     system::conn_status().await
 }
 
