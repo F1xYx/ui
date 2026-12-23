@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Права Glass Overlay для окон overlay и settings",
+  "windows": ["overlay", "settings"],
+  "permissions": ["core:default"]
+}

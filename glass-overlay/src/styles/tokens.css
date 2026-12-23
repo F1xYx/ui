@@ -1,0 +1,52 @@
+/* Дизайн-токены Liquid Glass (iOS 26). Тема управляется атрибутом data-theme. */
+
+:root {
+  --accent: #0a84ff;
+  --radius: 32px;
+  --blur: 40px;
+  --grain: 0.05;
+  --panel-opacity: 1;
+
+  --glass-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.06));
+  --glass-blur: blur(40px) saturate(190%) brightness(1.08);
+  --glass-border: rgba(255, 255, 255, 0.18);
+  --glass-top: inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  --tile-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.05));
+  --tile-border: rgba(255, 255, 255, 0.14);
+
+  --text: rgba(255, 255, 255, 0.96);
+  --text2: rgba(255, 255, 255, 0.62);
+  --dim: rgba(0, 0, 0, 0.25);
+
+  --wifi: #0a84ff;
+  --bt: #5e5ce6;
+  --dnd: #bf5af2;
+  --night: #ffd60a;
+  --ok: #30d158;
+  --warn: #ff9f0a;
+  --danger: #ff453a;
+
+  --font: "SF Pro Display", "SF Pro Text", "Segoe UI Variable", "Segoe UI", Inter,
+    -apple-system, system-ui, sans-serif;
+}
+
+[data-theme="dark"] {
+  --glass-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.06));
+  --glass-border: rgba(255, 255, 255, 0.18);
+  --text: rgba(255, 255, 255, 0.96);
+  --text2: rgba(255, 255, 255, 0.62);
+  --dim: rgba(0, 0, 0, 0.25);
+}
+
+[data-theme="light"] {
+  --glass-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0.22));
+  --glass-border: rgba(255, 255, 255, 0.5);
+  --glass-top: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --tile-bg: linear-gradient(135deg, rgba(255, 255, 255, 0.4), rgba(255, 255, 255, 0.16));
+  --text: rgba(15, 20, 32, 0.94);
+  --text2: rgba(15, 20, 32, 0.55);
+  --dim: rgba(120, 130, 150, 0.18);
+}
+
+/* Reduce Transparency обрабатывается в glass.css (селекторы .ov-left>*, .nf и т.д.) */
+
