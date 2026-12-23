@@ -43,11 +43,16 @@ impl Default for NotificationsState {
 
 pub fn current_state(app: &AppHandle) -> NotifState {
     let ns = app.state::<NotificationsState>();
-    NotifState {
-        items: ns.items.lock().unwrap().clone(),
-        dnd: *ns.dnd.lock().unwrap(),
+    // Guards сохраняем в переменные: временные MutexGuard не должны
+    // дропнуться раньше, чем соберётся итоговая структура.
+    let items = ns.items.lock().unwrap().clone();
+    let dnd = *ns.dnd.lock().unwrap();
+    let state = NotifState {
+        items,
+        dnd,
         supported: true,
-    }
+    };
+    state
 }
 
 fn emit(app: &AppHandle) {
@@ -76,7 +81,7 @@ pub fn poll(app: &AppHandle) {
     match fetched {
         Ok(list) => {
             let mut items = ns.items.lock().unwrap();
-            let mut dismissed = ns.dismissed.lock().unwrap();
+            let dismissed = ns.dismissed.lock().unwrap();
             let known: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
             for item in list {
                 // Режим «Не беспокоить»: сразу убираем тосты из Центра уведомлений,
@@ -106,7 +111,7 @@ pub fn poll(app: &AppHandle) {
         }
         Err(e) => {
             // На этой ОС/у этого демона чтение недоступно — сообщаем фронтенду.
-            let mut items = ns.items.lock().unwrap();
+            let items = ns.items.lock().unwrap();
             if items.is_empty() {
                 drop(items);
                 let st = current_state(app);
@@ -129,10 +134,12 @@ async fn fetch_new(_app: &AppHandle, _muted: &[String]) -> Result<Vec<Notificati
     let listener = UserNotificationListener::Current().map_err(|e| e.to_string())?;
     let ns = _app.state::<NotificationsState>();
     if !ns.access_granted.load(Ordering::Relaxed) {
+        // IAsyncOperation в windows 0.58 не реализует Future: ждём блокирующе через .get()
+        // (функция вызывается из блокирующего poll-потока через block_on).
         let status = listener
             .RequestAccessAsync()
             .map_err(|e| e.to_string())?
-            .await
+            .get()
             .map_err(|e| e.to_string())?;
         let ok = status == UserNotificationListenerAccessStatus::Allowed;
         ns.access_granted.store(ok, Ordering::Relaxed);
@@ -143,7 +150,7 @@ async fn fetch_new(_app: &AppHandle, _muted: &[String]) -> Result<Vec<Notificati
     let list = listener
         .GetNotificationsAsync(NotificationKinds::Toast)
         .map_err(|e| e.to_string())?
-        .await
+        .get()
         .map_err(|e| e.to_string())?;
     let count = list.Size().map_err(|e| e.to_string())?;
     let generic = windows::core::HSTRING::from("ToastGeneric");
@@ -156,17 +163,24 @@ async fn fetch_new(_app: &AppHandle, _muted: &[String]) -> Result<Vec<Notificati
         } else {
             0
         };
-        // Реальное имя приложения: AppId (AUMID) -> DisplayName из реестра.
-        let app = match n.AppId() {
-            Ok(a) => {
-                let a = a.to_string_lossy().to_string();
-                if a.is_empty() {
-                    "Windows".into()
-                } else {
-                    crate::system::friendly_name(&a)
-                }
+        // Реальное имя приложения: в windows-rs 0.58 AUMID даёт пара
+        // UserNotification::AppInfo -> AppUserModelId (нужна feature
+        // "ApplicationModel"); DisplayName берём из реестра по AUMID.
+        let app = {
+            let aumid = n
+                .AppInfo()
+                .ok()
+                .and_then(|info| {
+                    info.AppUserModelId()
+                        .ok()
+                        .map(|a| a.to_string_lossy().to_string())
+                })
+                .unwrap_or_default();
+            if aumid.is_empty() {
+                "Windows".to_string()
+            } else {
+                crate::system::friendly_name(&aumid)
             }
-            Err(_) => "Windows".into(),
         };
         let (mut title, mut body) = (String::new(), String::new());
         if let Ok(notification) = n.Notification() {
