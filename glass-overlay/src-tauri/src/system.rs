@@ -2,6 +2,7 @@
 //! ночной свет (гамма), батарея, CPU/RAM, радио (Wi-Fi/Bluetooth/хот-спот/
 //! авиарежим) и действия плиток. Всё — через официальные API ОС.
 
+use base64::Engine;
 use serde::Serialize;
 use std::process::Command;
 use std::sync::Mutex;
@@ -313,7 +314,6 @@ async fn np_linux(prefer: &[String], want_cover: bool, selected: Option<&str>) -
 fn smtc_sessions(
     manager: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
 ) -> Vec<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
-    use windows::Media::Control::GlobalSystemMediaTransportControlsSession;
     let Ok(sessions) = manager.GetSessions() else {
         return Vec::new();
     };
@@ -374,7 +374,7 @@ fn is_playing(
 
 /// Красивое имя плеера по AUMID: реестр (DisplayName) -> очистка строки.
 #[cfg(target_os = "windows")]
-fn friendly_name(aumid: &str) -> String {
+pub fn friendly_name(aumid: &str) -> String {
     use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
 
     let key = aumid.split('!').next().unwrap_or(aumid).trim();
@@ -453,12 +453,14 @@ async fn np_windows(
     want_cover: bool,
     selected: Option<&str>,
 ) -> Option<NowPlaying> {
+    use windows::core::Interface;
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
     use windows::Media::MediaPlaybackAutoRepeatMode;
 
+    // IAsyncOperation в windows 0.58 не реализует Future — ждём блокирующе через .get().
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .ok()?
-        .await
+        .get()
         .ok()?;
     let sessions = smtc_sessions(&manager);
     if sessions.is_empty() {
@@ -476,7 +478,7 @@ async fn np_windows(
         friendly_name(&source)
     };
 
-    let props = session.TryGetMediaPropertiesAsync().ok()?.await.ok()?;
+    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let title = props
         .Title()
         .map(|s| s.to_string())
@@ -505,11 +507,16 @@ async fn np_windows(
 
     let playing = is_playing(&session);
 
+    // IsShuffleActive/AutoRepeatMode возвращают IReference<T> — извлекаем через .Value().
     let (shuffle, repeat) = match session.GetPlaybackInfo() {
         Ok(pi) => (
-            pi.IsShuffleActive().ok().unwrap_or(false),
+            pi.IsShuffleActive()
+                .ok()
+                .and_then(|v| v.Value().ok())
+                .unwrap_or(false),
             pi.AutoRepeatMode()
                 .ok()
+                .and_then(|v| v.Value().ok())
                 .map(|m| {
                     if m == MediaPlaybackAutoRepeatMode::Track {
                         "track".to_string()
@@ -526,23 +533,39 @@ async fn np_windows(
 
     let mut cover = None;
     if want_cover {
-        if let Ok(Some(art)) = props.Thumbnail() {
-            if let Ok(stream) = art.OpenReadAsync().await {
-                let size = stream.Size();
+        // Thumbnail() возвращает Result<IRandomAccessStreamReference> (не Option).
+        if let Ok(art) = props.Thumbnail() {
+            // OpenReadAsync() -> Result<IAsyncOperation<...>>: сначала снимаем внешний
+            // Result, затем блокирующе ждём операцию через .get().
+            let opened = art.OpenReadAsync().ok().and_then(|op| op.get().ok());
+            if let Some(stream) = opened {
+                // Size() в windows-rs 0.58 — Result<u64>.
+                let size = stream.Size().unwrap_or(0);
                 if size > 0 && size < 20_000_000 {
-                    if let Ok(reader) =
-                        windows::Storage::Streams::DataReader::CreateDataReader(&stream)
-                    {
-                        if reader.LoadAsync(size).await.is_ok() {
-                            if let Ok(bytes) = reader.ReadBytes(size) {
-                                let mime = stream
-                                    .ContentType()
-                                    .map(|c| c.to_string())
-                                    .unwrap_or_else(|_| "image/jpeg".into());
-                                cover = Some(format!(
-                                    "data:{mime};base64,{}",
-                                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                                ));
+                    // CreateDataReader принимает IInputStream; получаем его через
+                    // QueryInterface (неявного приведения иерархий интерфейсов нет).
+                    if let Ok(input) = stream.cast::<windows::Storage::Streams::IInputStream>() {
+                        if let Ok(reader) =
+                            windows::Storage::Streams::DataReader::CreateDataReader(&input)
+                        {
+                            // LoadAsync() -> Result<DataReaderLoadOperation>; .get() ждёт загрузки.
+                            let loaded = reader
+                                .LoadAsync(size as u32)
+                                .ok()
+                                .and_then(|op| op.get().ok());
+                            if loaded.is_some() {
+                                // ReadBytes принимает срез &mut [u8] нужной длины.
+                                let mut bytes = vec![0u8; size as usize];
+                                if reader.ReadBytes(&mut bytes).is_ok() {
+                                    let mime = stream
+                                        .ContentType()
+                                        .map(|c| c.to_string())
+                                        .unwrap_or_else(|_| "image/jpeg".into());
+                                    cover = Some(format!(
+                                        "data:{mime};base64,{}",
+                                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                                    ));
+                                }
                             }
                         }
                     }
@@ -558,8 +581,9 @@ async fn np_windows(
         playing,
         position,
         duration,
-        source,
+        // id клонируем ДО перемещения source в поле структуры.
         id: source.clone(),
+        source,
         app,
         shuffle,
         repeat,
@@ -574,7 +598,7 @@ async fn sessions_windows() -> Vec<MediaSessionInfo> {
     let Some(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok() else {
         return Vec::new();
     };
-    let Ok(manager) = op.await else {
+    let Ok(manager) = op.get() else {
         return Vec::new();
     };
     smtc_sessions(&manager)
@@ -626,7 +650,7 @@ async fn target_session(
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .map_err(|e| e.to_string())?
-        .await
+        .get()
         .map_err(|e| e.to_string())?;
     let sessions = smtc_sessions(&manager);
     if sessions.is_empty() {
@@ -664,6 +688,7 @@ async fn do_media_action(action: &str, selected: Option<String>) -> Result<(), S
                 .GetPlaybackInfo()
                 .ok()
                 .and_then(|pi| pi.IsShuffleActive().ok())
+                .and_then(|v| v.Value().ok())
                 .unwrap_or(false);
             session.TryChangeShuffleActiveAsync(!cur)
         }
@@ -672,6 +697,7 @@ async fn do_media_action(action: &str, selected: Option<String>) -> Result<(), S
                 .GetPlaybackInfo()
                 .ok()
                 .and_then(|pi| pi.AutoRepeatMode().ok())
+                .and_then(|v| v.Value().ok())
                 .unwrap_or(MediaPlaybackAutoRepeatMode::None);
             let next = if cur == MediaPlaybackAutoRepeatMode::None {
                 MediaPlaybackAutoRepeatMode::Track
@@ -686,7 +712,7 @@ async fn do_media_action(action: &str, selected: Option<String>) -> Result<(), S
     };
     match op {
         Ok(o) => {
-            let _ = o.await;
+            let _ = o.get();
             Ok(())
         }
         Err(_) => win_media_keys(action),
@@ -700,21 +726,21 @@ async fn do_seek(secs: f64, selected: Option<String>) -> Result<(), String> {
     let op = session
         .TryChangePlaybackPositionAsync(ticks)
         .map_err(|_| "перемотка недоступна для этого плеера".to_string())?;
-    let _ = op.await;
+    let _ = op.get();
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn win_media_keys(action: &str) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-        VK_MEDIA_PREV_TRACK,
+        keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK,
+        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
     let tap = |vk: VIRTUAL_KEY| {
         unsafe {
-            keybd_event(vk, 0, windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0), 0);
-            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+            // keybd_event в windows 0.58 принимает bvk: u8, а не VIRTUAL_KEY.
+            keybd_event(vk.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(vk.0 as u8, 0, KEYEVENTF_KEYUP, 0);
         }
     };
     match action {
@@ -799,9 +825,10 @@ async fn do_seek(secs: f64, _selected: Option<String>) -> Result<(), String> {
 pub fn volume_get() -> Result<VolumeState, String> {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Media::Audio::{
-            EDataFlow, ERole, IAudioEndpointVolume, MMDeviceEnumerator,
-        };
+        // eRender/eConsole в 0.58 — константы уровня модуля (не ассоциированные).
+        use windows::Win32::Media::Audio::{eConsole, eRender, MMDeviceEnumerator};
+        // IAudioEndpointVolume в 0.58 находится в модуле Endpoints.
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
         };
@@ -811,13 +838,11 @@ pub fn volume_get() -> Result<VolumeState, String> {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| e.to_string())?;
             let device = enumerator
-                .GetDefaultAudioEndpoint(EDataFlow::eRender, ERole::eConsole)
+                .GetDefaultAudioEndpoint(eRender, eConsole)
                 .map_err(|e| e.to_string())?;
+            // Activate в 0.58: (CLSCTX, Option<*const PROPVARIANT>).
             let vol: IAudioEndpointVolume = device
-                .Activate(
-                    CLSCTX_ALL.0,
-                    None::<*const std::ffi::c_void>,
-                )
+                .Activate(CLSCTX_ALL, None)
                 .map_err(|e| e.to_string())?;
             let level = vol.GetMasterVolumeLevelScalar().map_err(|e| e.to_string())?;
             let muted = vol
@@ -868,7 +893,8 @@ pub fn volume_set(v: f64) -> Result<(), String> {
     let v = v.clamp(0.0, 1.0);
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Media::Audio::{EDataFlow, ERole, IAudioEndpointVolume, MMDeviceEnumerator};
+        use windows::Win32::Media::Audio::{eConsole, eRender, MMDeviceEnumerator};
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
         };
@@ -877,12 +903,13 @@ pub fn volume_set(v: f64) -> Result<(), String> {
             let enumerator: windows::Win32::Media::Audio::IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
             let device = enumerator
-                .GetDefaultAudioEndpoint(EDataFlow::eRender, ERole::eConsole)
+                .GetDefaultAudioEndpoint(eRender, eConsole)
                 .map_err(|e| e.to_string())?;
             let vol: IAudioEndpointVolume = device
-                .Activate(CLSCTX_ALL.0, None::<*const std::ffi::c_void>)
+                .Activate(CLSCTX_ALL, None)
                 .map_err(|e| e.to_string())?;
-            vol.SetMasterVolumeLevelScalar(v as f32, None::<*const windows::core::GUID>)
+            // pguideventcontext: *const GUID (не Option) — передаём null.
+            vol.SetMasterVolumeLevelScalar(v as f32, std::ptr::null())
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -912,7 +939,8 @@ pub fn volume_set(v: f64) -> Result<(), String> {
 pub fn volume_toggle_mute() -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Media::Audio::{EDataFlow, ERole, IAudioEndpointVolume, MMDeviceEnumerator};
+        use windows::Win32::Media::Audio::{eConsole, eRender, MMDeviceEnumerator};
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
         };
@@ -921,13 +949,14 @@ pub fn volume_toggle_mute() -> Result<bool, String> {
             let enumerator: windows::Win32::Media::Audio::IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
             let device = enumerator
-                .GetDefaultAudioEndpoint(EDataFlow::eRender, ERole::eConsole)
+                .GetDefaultAudioEndpoint(eRender, eConsole)
                 .map_err(|e| e.to_string())?;
             let vol: IAudioEndpointVolume = device
-                .Activate(CLSCTX_ALL.0, None::<*const std::ffi::c_void>)
+                .Activate(CLSCTX_ALL, None)
                 .map_err(|e| e.to_string())?;
             let muted = vol.GetMute().map(|m| m.as_bool()).unwrap_or(false);
-            vol.SetMute((!muted).into(), None::<*const windows::core::GUID>)
+            // bmute: bool напрямую реализует Param<BOOL>, pguideventcontext: *const GUID.
+            vol.SetMute(!muted, std::ptr::null())
                 .map_err(|e| e.to_string())?;
             Ok(!muted)
         }
@@ -981,13 +1010,14 @@ fn ddc_monitors() -> Vec<windows::Win32::Devices::Display::PHYSICAL_MONITOR> {
         PHYSICAL_MONITOR,
     };
     use windows::Win32::Foundation::LPARAM;
-    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MONITORENUMPROC};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 
     use monitor_enum::{mon_cb, MONS};
 
     MONS.with(|m| m.borrow_mut().clear());
     unsafe {
-        EnumDisplayMonitors(HDC::default(), None, Some(mon_cb as MONITORENUMPROC), LPARAM(0));
+        // lpfnenum: MONITORENUMPROC = Option<fn> — передаём Some(mon_cb) без каста.
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(mon_cb), LPARAM(0));
     }
     let mut raw: Vec<isize> = Vec::new();
     MONS.with(|m| raw = m.borrow().clone());
@@ -997,14 +1027,16 @@ fn ddc_monitors() -> Vec<windows::Win32::Devices::Display::PHYSICAL_MONITOR> {
         let hmon = HMONITOR(hm as *mut std::ffi::c_void);
         let mut count: u32 = 0;
         unsafe {
-            if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).as_bool() && count > 0 {
+            // В 0.58 GetNumberOfPhysicalMonitorsFromHMONITOR возвращает Result<()>.
+            if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_ok() && count > 0 {
                 let mut arr: Vec<PHYSICAL_MONITOR> = (0..count)
                     .map(|_| PHYSICAL_MONITOR {
                         hPhysicalMonitor: windows::Win32::Foundation::HANDLE::default(),
                         szPhysicalMonitorDescription: [0; 128],
                     })
                     .collect();
-                if GetPhysicalMonitorsFromHMONITOR(hmon, count, arr.as_mut_ptr()).as_bool() {
+                // GetPhysicalMonitorsFromHMONITOR принимает срез &mut [PHYSICAL_MONITOR].
+                if GetPhysicalMonitorsFromHMONITOR(hmon, &mut arr).is_ok() {
                     out.extend(arr);
                 }
             }
@@ -1023,7 +1055,8 @@ fn ddc_brightness_get() -> Option<f64> {
     for m in monitors {
         unsafe {
             let (mut mn, mut cur, mut mx): (u32, u32, u32) = (0, 0, 0);
-            if GetMonitorBrightness(m.hPhysicalMonitor, &mut mn, &mut cur, &mut mx).as_bool()
+            // GetMonitorBrightness в 0.58 возвращает i32.
+            if GetMonitorBrightness(m.hPhysicalMonitor, &mut mn, &mut cur, &mut mx) != 0
                 && mx > mn
             {
                 sum += (cur - mn) as f64 / (mx - mn) as f64;
@@ -1047,11 +1080,12 @@ fn ddc_brightness_set(v: f64) -> bool {
     for m in monitors {
         unsafe {
             let (mut mn, mut cur, mut mx): (u32, u32, u32) = (0, 0, 0);
-            if GetMonitorBrightness(m.hPhysicalMonitor, &mut mn, &mut cur, &mut mx).as_bool()
+            if GetMonitorBrightness(m.hPhysicalMonitor, &mut mn, &mut cur, &mut mx) != 0
                 && mx > mn
             {
                 let target = mn + ((v * (mx - mn) as f64).round() as u32).clamp(0, mx - mn);
-                if SetMonitorBrightness(m.hPhysicalMonitor, target).as_bool() {
+                // SetMonitorBrightness в 0.58 возвращает i32.
+                if SetMonitorBrightness(m.hPhysicalMonitor, target) != 0 {
                     applied = true;
                 }
             }
@@ -1192,7 +1226,6 @@ fn warm_ramp(strength: f64) -> [u16; 768] {
 /// Список активных дисплеев по именам устройств ("\\\\.\\DISPLAY1"...).
 #[cfg(target_os = "windows")]
 fn display_devices() -> Vec<String> {
-    use windows::Win32::Foundation::BOOL;
     use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
     let mut out = Vec::new();
     let mut num = 0u32;
@@ -1234,17 +1267,23 @@ fn display_devices() -> Vec<String> {
 fn apply_gamma(device: &str, ramp: &[u16; 768]) -> Result<(), String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::BOOL;
-    use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, SetDeviceGammaRamp, DEVMODEW};
+    // В windows 0.58 SetDeviceGammaRamp/GetDeviceGammaRamp живут в UI::ColorSystem.
+    use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
+    use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, DEVMODEW};
     let dev = HSTRING::from(device);
     unsafe {
+        // CreateDCW возвращает HDC напрямую (не Result), 4-й аргумент — Option<*const DEVMODEW>.
         let hdc = CreateDCW(
             PCWSTR::null(),
             PCWSTR::from_raw(dev.as_ptr()),
             PCWSTR::null(),
-            std::ptr::null::<DEVMODEW>(),
-        )
-        .map_err(|e| format!("CreateDC({device}): {e}"))?;
-        let ok: BOOL = SetDeviceGammaRamp(hdc, ramp.as_ptr());
+            Some(std::ptr::null::<DEVMODEW>()),
+        );
+        if hdc.is_invalid() {
+            return Err(format!("CreateDC({device}) не создан"));
+        }
+        // lpramp: *const c_void.
+        let ok: BOOL = SetDeviceGammaRamp(hdc, ramp.as_ptr().cast::<std::ffi::c_void>());
         let res = if ok.as_bool() {
             Ok(())
         } else {
@@ -1258,18 +1297,22 @@ fn apply_gamma(device: &str, ramp: &[u16; 768]) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 fn save_gamma(device: &str) -> Option<[u16; 768]> {
     use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, GetDeviceGammaRamp, DEVMODEW};
+    use windows::Win32::UI::ColorSystem::GetDeviceGammaRamp;
+    use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, DEVMODEW};
     let dev = HSTRING::from(device);
     unsafe {
         let hdc = CreateDCW(
             PCWSTR::null(),
             PCWSTR::from_raw(dev.as_ptr()),
             PCWSTR::null(),
-            std::ptr::null::<DEVMODEW>(),
-        )
-        .ok()?;
+            Some(std::ptr::null::<DEVMODEW>()),
+        );
+        if hdc.is_invalid() {
+            return None;
+        }
         let mut ramp = [0u16; 768];
-        let ok = GetDeviceGammaRamp(hdc, ramp.as_mut_ptr());
+        // lpramp: *mut c_void.
+        let ok = GetDeviceGammaRamp(hdc, ramp.as_mut_ptr().cast::<std::ffi::c_void>());
         let _ = DeleteDC(hdc);
         if ok.as_bool() {
             Some(ramp)
@@ -1337,7 +1380,8 @@ fn battery() -> (Option<f64>, bool) {
         use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
         let mut st = SYSTEM_POWER_STATUS::default();
         unsafe {
-            if GetSystemPowerStatus(&mut st).as_bool() {
+            // GetSystemPowerStatus в 0.58 возвращает Result<()>.
+            if GetSystemPowerStatus(&mut st).is_ok() {
                 let level = if st.BatteryLifePercent <= 100 {
                     Some(st.BatteryLifePercent as f64 / 100.0)
                 } else {
@@ -1418,7 +1462,7 @@ async fn radio_set(kind: &str, on: bool) -> Result<bool, String> {
     };
     let radios = Radio::GetRadiosAsync()
         .map_err(|e| e.to_string())?
-        .await
+        .get()
         .map_err(|e| e.to_string())?;
     let count = radios.Size().map_err(|e| e.to_string())?;
     for i in 0..count {
@@ -1427,7 +1471,7 @@ async fn radio_set(kind: &str, on: bool) -> Result<bool, String> {
             let target = if on { RadioState::On } else { RadioState::Off };
             r.SetStateAsync(target)
                 .map_err(|e| e.to_string())?
-                .await
+                .get()
                 .map_err(|e| e.to_string())?;
             let state = r.State().map_err(|e| e.to_string())?;
             return Ok(state == RadioState::On);
@@ -1446,7 +1490,7 @@ async fn radio_state(kind: &str) -> Result<bool, String> {
     };
     let radios = Radio::GetRadiosAsync()
         .map_err(|e| e.to_string())?
-        .await
+        .get()
         .map_err(|e| e.to_string())?;
     let count = radios.Size().map_err(|e| e.to_string())?;
     for i in 0..count {
@@ -1480,7 +1524,7 @@ async fn bt_connected_count() -> Option<u32> {
     let sel = HSTRING::from(BT_CONNECTED_AQS);
     let coll = DeviceInformation::FindAllAsyncAqsFilter(&sel)
         .ok()?
-        .await
+        .get()
         .ok()?;
     coll.Size().ok()
 }
@@ -1603,9 +1647,9 @@ pub async fn conn_toggle(kind: &str) -> Result<bool, String> {
                 let m = tethering_manager().await?;
                 let st = m.TetheringOperationalState().map_err(|e| e.to_string())?;
                 if st == TetheringOperationalState::On {
-                    m.StopTetheringAsync().map_err(|e| e.to_string())?.await.map_err(|e| e.to_string())?;
+                    m.StopTetheringAsync().map_err(|e| e.to_string())?.get().map_err(|e| e.to_string())?;
                 } else {
-                    m.StartTetheringAsync().map_err(|e| e.to_string())?.await.map_err(|e| e.to_string())?;
+                    m.StartTetheringAsync().map_err(|e| e.to_string())?.get().map_err(|e| e.to_string())?;
                 }
                 let st = m.TetheringOperationalState().map_err(|e| e.to_string())?;
                 Ok(st == TetheringOperationalState::On)
@@ -1702,10 +1746,12 @@ pub fn tile_action(name: &str) -> Result<String, String> {
         "sleep" => {
             #[cfg(target_os = "windows")]
             {
-                use windows::Win32::Foundation::BOOL;
+                // SetSuspendState в 0.58 принимает BOOLEAN (windows::Win32::Foundation),
+                // а не BOOL. BOOLEAN(0) == false.
+                use windows::Win32::Foundation::BOOLEAN;
                 use windows::Win32::System::Power::SetSuspendState;
                 let ok = unsafe {
-                    SetSuspendState(BOOL(0), BOOL(0), BOOL(0)) // hibernate=false -> сон
+                    SetSuspendState(BOOLEAN(0), BOOLEAN(0), BOOLEAN(0)) // hibernate=false -> сон
                 };
                 if ok.as_bool() {
                     Ok("Сон включён".into())
@@ -1767,10 +1813,11 @@ pub fn tile_action(name: &str) -> Result<String, String> {
                     keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_D, VK_LWIN,
                 };
                 unsafe {
-                    keybd_event(VK_LWIN, 0, KEYBD_EVENT_FLAGS(0), 0);
-                    keybd_event(VK_D, 0, KEYBD_EVENT_FLAGS(0), 0);
-                    keybd_event(VK_D, 0, KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
+                    // keybd_event в 0.58 принимает bvk: u8.
+                    keybd_event(VK_LWIN.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(VK_D.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(VK_D.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+                    keybd_event(VK_LWIN.0 as u8, 0, KEYEVENTF_KEYUP, 0);
                 }
                 Ok("Рабочий стол показан".into())
             }
